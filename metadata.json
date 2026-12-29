@@ -1,0 +1,6 @@
+{
+  "name": "APPNOVA",
+  "description": "Full-stack Android APK and XAPK marketplace with public discovery, user dashboard, developer console, super admin panel, automation center, real package inspection, and AI-assisted listing generation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
