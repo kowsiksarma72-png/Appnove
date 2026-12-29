@@ -11,6 +11,7 @@ import { AutomationCenter } from './components/AutomationCenter';
 import { InfoPages } from './components/InfoPages';
 import { AuthModal } from './components/AuthModal';
 import { CompareBar } from './components/CompareBar';
+import { ErrorBoundary } from './components/ErrorBoundary';
 
 function AppShell() {
   const { route, toast } = useApp();
@@ -60,8 +61,10 @@ function AppShell() {
 
 export default function App() {
   return (
-    <AppProvider>
-      <AppShell />
-    </AppProvider>
+    <ErrorBoundary>
+      <AppProvider>
+        <AppShell />
+      </AppProvider>
+    </ErrorBoundary>
   );
 }

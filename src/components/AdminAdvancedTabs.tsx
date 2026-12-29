@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Trash2, Plus, Download, RefreshCw } from 'lucide-react';
-import { apiFetch, getAuthToken, isUnauthorizedError } from '../lib/api';
+import { apiFetch, apiUrl, getAuthToken, isUnauthorizedError } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import { formatDateShort } from '../utils/marketplace';
 
@@ -571,7 +571,7 @@ export function AdminDmcaAndPrivacyTab({ onAuthExpired }: AdminTabProps = {}) {
   const downloadEvidence = async (id: string, name: string) => {
     try {
       const token = getAuthToken();
-      const resp = await fetch(`/api/admin/dmca/${id}/evidence`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      const resp = await fetch(apiUrl(`/api/admin/dmca/${id}/evidence`), { headers: token ? { Authorization: `Bearer ${token}` } : {} });
       if (resp.status === 401) {
         onAuthExpired?.('Authentication required. Please unlock the Super Admin Panel again.');
         return;
@@ -801,7 +801,7 @@ export function AdminAccountsTab({ onRefresh, onAuthExpired }: { onRefresh: () =
   const exportAudit = async () => {
     try {
       const token = getAuthToken();
-      const resp = await fetch('/api/admin/audit-export', { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      const resp = await fetch(apiUrl('/api/admin/audit-export'), { headers: token ? { Authorization: `Bearer ${token}` } : {} });
       if (resp.status === 401) {
         onAuthExpired?.('Authentication required. Please unlock the Super Admin Panel again.');
         return;

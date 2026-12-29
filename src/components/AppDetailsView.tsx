@@ -14,7 +14,8 @@ import {
   UserPlus,
   ExternalLink,
 } from 'lucide-react';
-import { apiFetch, getAuthToken } from '../lib/api';
+import { apiFetch, apiUrl, getAuthToken } from '../lib/api';
+import { auth, syncFavoriteToFirestore } from '../lib/firebase';
 import { useApp } from '../context/AppContext';
 import type { AppMirror, AppReview, AppSummary, AppVersion } from '../types/appnova';
 import { AppIcon } from './AppVisual';
@@ -147,7 +148,7 @@ export function AppDetailsView({ slug }: { slug: string }) {
       const token = getAuthToken();
       if (token) headers.set('Authorization', `Bearer ${token}`);
 
-      const resp = await fetch(url, { headers });
+      const resp = await fetch(apiUrl(url), { headers });
       if (!resp.ok) {
         const errBody = await resp.json().catch(() => null);
         throw new Error((errBody && errBody.error) || 'Download stream failed.');
@@ -245,6 +246,15 @@ export function AppDetailsView({ slug }: { slug: string }) {
         method: 'POST',
         body: JSON.stringify({ appId: app.id, listType }),
       });
+      if (auth.currentUser?.emailVerified) {
+        void syncFavoriteToFirestore({
+          appId: app.id,
+          appName: app.name,
+          appSlug: app.slug,
+          listType,
+          saved: res.saved,
+        }).catch(() => undefined);
+      }
       showToast(res.saved ? `Added to ${listType}.` : `Removed from ${listType}.`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Action failed.', 'error');

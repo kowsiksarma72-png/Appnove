@@ -1,3 +1,16 @@
+// Optional backend origin for split deployments (e.g. Netlify frontend + external Node backend).
+const RUNTIME_API_BASE =
+  typeof window !== 'undefined' && typeof (window as { __APPNOVA_API_BASE__?: unknown }).__APPNOVA_API_BASE__ === 'string'
+    ? String((window as { __APPNOVA_API_BASE__?: string }).__APPNOVA_API_BASE__)
+    : '';
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || RUNTIME_API_BASE || '').trim().replace(/\/+$/, '');
+
+export function apiUrl(path: string): string {
+  if (!path || /^https?:\/\//i.test(path)) return path;
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
+}
+
 // Session bearer token kept exclusively in JavaScript memory (never localStorage/sessionStorage).
 let activeBearerToken: string | null = null;
 
@@ -34,7 +47,7 @@ export async function apiFetch<T = unknown>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const resp = await fetch(url, {
+  const resp = await fetch(apiUrl(url), {
     ...options,
     headers,
   });

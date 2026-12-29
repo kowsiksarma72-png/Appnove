@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react';
 import { apiFetch, setAuthToken } from '../lib/api';
+import { subscribeFirebaseAuth, signOutFirebase } from '../lib/firebase';
 import type { AppSummary, AppViewRoute, PublicUser } from '../types/appnova';
 
 export type LanguageCode = string;
@@ -110,6 +111,8 @@ interface AppContextValue {
   route: AppViewRoute;
   navigate: (next: AppViewRoute) => void;
   user: PublicUser | null;
+  firebaseAuthReady: boolean;
+  firebaseUserUid: string | null;
   setSession: (token: string | null, user: PublicUser | null) => void;
   logout: () => Promise<void>;
   theme: 'dark' | 'light';
@@ -190,6 +193,8 @@ function routeToHash(r: AppViewRoute): string {
 export function AppProvider({ children }: { children: ReactNode }) {
   const [route, setRoute] = useState<AppViewRoute>(() => parseHashToRoute());
   const [user, setUser] = useState<PublicUser | null>(null);
+  const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
+  const [firebaseUserUid, setFirebaseUserUid] = useState<string | null>(null);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     const saved = typeof window !== 'undefined' ? window.localStorage.getItem('appnova_theme') : null;
     return saved === 'light' ? 'light' : 'dark';
@@ -249,6 +254,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [theme]);
 
   useEffect(() => {
+    const unsub = subscribeFirebaseAuth((fbUser) => {
+      setFirebaseUserUid(fbUser && fbUser.emailVerified ? fbUser.uid : null);
+      setFirebaseAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
     const onHashChange = () => setRoute(parseHashToRoute());
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
@@ -278,6 +291,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
       // Clear local session regardless
+    }
+    try {
+      await signOutFirebase();
+    } catch {
+      // Ignore Firebase sign-out cleanup errors
     }
     setAuthToken(null);
     setUser(null);
@@ -340,6 +358,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         route,
         navigate,
         user,
+        firebaseAuthReady,
+        firebaseUserUid,
         setSession,
         logout,
         theme,

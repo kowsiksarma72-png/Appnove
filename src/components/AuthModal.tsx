@@ -1,125 +1,65 @@
-import { useEffect, useRef, useState } from 'react';
-import { X, ShieldCheck, AlertCircle } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { X, ShieldCheck, AlertCircle, Loader2 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { signInWithFirebaseGoogle, syncUserProfileToFirestore } from '../lib/firebase';
 import { useApp, isAuthorizedSuperAdmin } from '../context/AppContext';
 import type { PublicUser } from '../types/appnova';
 
-interface SetupStatus {
-  googleAuthConfigured: boolean;
-  googleClientId: string;
-  firebaseConfigured: boolean;
-  allowNewRegistrations: boolean;
-}
-
-declare global {
-  interface Window {
-    google?: {
-      accounts?: {
-        id?: {
-          initialize: (cfg: {
-            client_id: string;
-            callback: (resp: { credential?: string }) => void;
-            auto_select?: boolean;
-          }) => void;
-          renderButton: (
-            el: HTMLElement,
-            opts: {
-              theme?: 'outline' | 'filled_blue' | 'filled_black';
-              size?: 'large' | 'medium' | 'small';
-              shape?: 'rectangular' | 'pill' | 'circle' | 'square';
-              text?: 'signin_with' | 'signup_with' | 'continue_with' | 'signin';
-              width?: number;
-            }
-          ) => void;
-        };
-      };
-    };
+function formatFirebaseAuthError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'Google sign-in popup was closed before completing.';
   }
+  if (code === 'auth/popup-blocked') {
+    return 'Pop-up was blocked by your browser. Allow pop-ups for this site and try again.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return 'This domain is not yet authorized in Firebase Authentication settings.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error while connecting to Firebase Authentication.';
+  }
+  return err instanceof Error ? err.message : 'Google Sign-In failed.';
 }
 
 export function AuthModal() {
   const { authModalOpen, closeAuthModal, setSession, showToast } = useApp();
-  const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [showSetupHint, setShowSetupHint] = useState(false);
-  const googleBtnRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!authModalOpen) return;
     setError('');
-    setShowSetupHint(false);
-    apiFetch<SetupStatus>('/api/auth/setup-status')
-      .then(setSetupStatus)
-      .catch(() => setSetupStatus(null));
+    setBusy(false);
   }, [authModalOpen]);
 
-  useEffect(() => {
-    if (!authModalOpen || !setupStatus?.googleAuthConfigured || !setupStatus.googleClientId) return;
-
-    const handleCredential = async (response: { credential?: string }) => {
-      if (!response.credential) {
-        setError('Google did not return a valid sign-in credential.');
-        return;
-      }
-      setBusy(true);
-      setError('');
-      try {
-        const res = await apiFetch<{ token: string; user: PublicUser }>('/api/auth/google', {
-          method: 'POST',
-          body: JSON.stringify({ idToken: response.credential }),
-        });
-        setSession(res.token, res.user);
-        const isOwner = isAuthorizedSuperAdmin(res.user);
-        showToast(
-          isOwner ? 'Signed in as Super Admin owner.' : `Welcome, ${res.user.name}.`,
-          'success'
-        );
-        closeAuthModal();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Google Sign-In failed.');
-      } finally {
-        setBusy(false);
-      }
-    };
-
-    const initGoogleButton = () => {
-      if (!window.google?.accounts?.id || !googleBtnRef.current) return;
-      googleBtnRef.current.innerHTML = '';
-      window.google.accounts.id.initialize({
-        client_id: setupStatus.googleClientId,
-        callback: (resp) => void handleCredential(resp),
+  const handleGoogleSignIn = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const { firebaseUser, idToken } = await signInWithFirebaseGoogle();
+      const res = await apiFetch<{ token: string; user: PublicUser }>('/api/auth/firebase', {
+        method: 'POST',
+        body: JSON.stringify({ idToken }),
       });
-      window.google.accounts.id.renderButton(googleBtnRef.current, {
-        theme: 'filled_blue',
-        size: 'large',
-        shape: 'rectangular',
-        text: 'continue_with',
-        width: 340,
-      });
-    };
-
-    if (window.google?.accounts?.id) {
-      initGoogleButton();
-      return;
+      setSession(res.token, res.user);
+      void syncUserProfileToFirestore(firebaseUser).catch(() => undefined);
+      const isOwner = isAuthorizedSuperAdmin(res.user);
+      showToast(
+        isOwner ? 'Signed in as Super Admin owner.' : `Welcome, ${res.user.name}.`,
+        'success',
+      );
+      closeAuthModal();
+    } catch (err) {
+      setError(formatFirebaseAuthError(err));
+    } finally {
+      setBusy(false);
     }
-
-    const scriptId = 'appnova-gsi-script';
-    let script = document.getElementById(scriptId) as HTMLScriptElement | null;
-    if (!script) {
-      script = document.createElement('script');
-      script.id = scriptId;
-      script.src = 'https://accounts.google.com/gsi/client';
-      script.async = true;
-      script.defer = true;
-      script.onload = initGoogleButton;
-      script.onerror = () => setError('Unable to load Google Sign-In script. Check your network connection.');
-      document.head.appendChild(script);
-    } else {
-      script.addEventListener('load', initGoogleButton);
-      return () => script?.removeEventListener('load', initGoogleButton);
-    }
-  }, [authModalOpen, setupStatus, closeAuthModal, setSession, showToast]);
+  };
 
   if (!authModalOpen) return null;
 
@@ -164,34 +104,37 @@ export function AuthModal() {
           </div>
         )}
 
-        <div className="py-2 flex flex-col items-center gap-4">
-          {setupStatus?.googleAuthConfigured ? (
-            <div className="w-full flex flex-col items-center gap-3">
-              <div ref={googleBtnRef} className="min-h-[44px] flex items-center justify-center" />
-              {busy && <p className="text-xs text-slate-500">Verifying your Google account...</p>}
-            </div>
-          ) : (
-            <div className="w-full space-y-3">
-              <button
-                type="button"
-                onClick={() => setShowSetupHint(true)}
-                className="w-full py-2.5 px-4 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition-colors shadow-sm"
-              >
-                <svg viewBox="0 0 24 24" className="w-5 h-5" aria-hidden="true">
-                  <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
-                  <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z" />
-                  <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z" />
-                  <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z" />
-                </svg>
-                Continue with Google
-              </button>
-              {showSetupHint && (
-                <div className="rounded-lg border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
-                  Google OAuth is not connected yet. Add your Google Cloud Web OAuth Client ID as <code className="font-mono font-semibold">GOOGLE_CLIENT_ID</code> in environment secrets and authorize this site origin to activate live Google Sign-In.
-                </div>
-              )}
-            </div>
-          )}
+        <div className="py-2 flex flex-col items-center gap-3">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleGoogleSignIn()}
+            className="w-full py-2.5 px-4 rounded-lg bg-white hover:bg-slate-50 disabled:opacity-60 border border-slate-300 text-slate-800 text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition-colors shadow-sm"
+          >
+            {busy ? (
+              <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
+            ) : (
+              <svg viewBox="0 0 24 24" className="w-5 h-5" aria-hidden="true">
+                <path
+                  fill="#4285F4"
+                  d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                />
+                <path
+                  fill="#34A853"
+                  d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                />
+                <path
+                  fill="#FBBC05"
+                  d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                />
+                <path
+                  fill="#EA4335"
+                  d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                />
+              </svg>
+            )}
+            <span>{busy ? 'Connecting to Google...' : 'Continue with Google'}</span>
+          </button>
         </div>
 
         <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center leading-relaxed">

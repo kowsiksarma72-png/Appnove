@@ -57,6 +57,107 @@ import { registerAdvancedRoutes } from './server/advanced-routes.ts';
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
+interface FirebaseAppletConfig {
+  projectId?: string;
+  oAuthClientId?: string;
+  firestoreDatabaseId?: string;
+}
+
+function loadFirebaseAppletConfig(): FirebaseAppletConfig {
+  try {
+    const raw = fs.readFileSync(path.resolve(process.cwd(), 'firebase-applet-config.json'), 'utf8');
+    return JSON.parse(raw) as FirebaseAppletConfig;
+  } catch {
+    return {};
+  }
+}
+
+const firebaseAppletConfig = loadFirebaseAppletConfig();
+const FIREBASE_PROJECT_ID = (firebaseAppletConfig.projectId || process.env.FIREBASE_PROJECT_ID || '').trim();
+const FIREBASE_OAUTH_CLIENT_ID = (process.env.GOOGLE_CLIENT_ID || firebaseAppletConfig.oAuthClientId || '').trim();
+
+let firebaseCertCache: { certs: Record<string, string>; expiresAt: number } = { certs: {}, expiresAt: 0 };
+
+async function getFirebasePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  if (!forceRefresh && Date.now() < firebaseCertCache.expiresAt && Object.keys(firebaseCertCache.certs).length > 0) {
+    return firebaseCertCache.certs;
+  }
+  const resp = await fetch('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com', {
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!resp.ok) {
+    throw new Error('Unable to fetch Firebase public verification certificates.');
+  }
+  const cacheControl = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = /max-age=(\d+)/i.exec(cacheControl);
+  const maxAgeMs = maxAgeMatch ? Number(maxAgeMatch[1]) * 1000 : 3600_000;
+  const certs = (await resp.json()) as Record<string, string>;
+  firebaseCertCache = { certs, expiresAt: Date.now() + maxAgeMs };
+  return certs;
+}
+
+async function verifyFirebaseIdToken(
+  idToken: string,
+  expectedProjectId: string,
+): Promise<{ email: string; name: string; picture: string; uid: string }> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Malformed Firebase ID token.');
+  }
+  const [encodedHeader, encodedPayload, encodedSig] = parts;
+  const header = JSON.parse(Buffer.from(encodedHeader, 'base64url').toString('utf8')) as { alg?: string; kid?: string };
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new Error('Unsupported Firebase token header.');
+  }
+  let certs = await getFirebasePublicCerts(false);
+  let cert = certs[header.kid];
+  if (!cert) {
+    certs = await getFirebasePublicCerts(true);
+    cert = certs[header.kid];
+  }
+  if (!cert) {
+    throw new Error('Firebase signing certificate not found.');
+  }
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${encodedHeader}.${encodedPayload}`);
+  verifier.end();
+  const signatureOk = verifier.verify(cert, Buffer.from(encodedSig, 'base64url'));
+  if (!signatureOk) {
+    throw new Error('Firebase ID token signature verification failed.');
+  }
+  const claims = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8')) as {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    auth_time?: number;
+    email?: string;
+    email_verified?: boolean;
+    name?: string;
+    picture?: string;
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (claims.aud !== expectedProjectId || claims.iss !== `https://securetoken.google.com/${expectedProjectId}`) {
+    throw new Error('Firebase token project or issuer mismatch.');
+  }
+  if (!claims.sub || claims.sub.length > 128) {
+    throw new Error('Invalid Firebase subject claim.');
+  }
+  if (!claims.exp || claims.exp <= nowSec || (claims.iat && claims.iat > nowSec + 300)) {
+    throw new Error('Firebase session token is expired or not yet valid.');
+  }
+  if (!claims.email || claims.email_verified !== true) {
+    throw new Error('Verified Google email address is required.');
+  }
+  return {
+    uid: claims.sub,
+    email: claims.email.trim().toLowerCase(),
+    name: claims.name || claims.email.split('@')[0] || 'User',
+    picture: claims.picture || '',
+  };
+}
+
 interface AuthUser {
   id: string;
   email: string;
@@ -362,6 +463,31 @@ app.use((_req, res, next) => {
   next();
 });
 
+// Optional CORS allowlist for split frontend deployments (e.g. Netlify -> external backend)
+const allowedOrigins = new Set(
+  (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean),
+);
+if (allowedOrigins.size > 0) {
+  app.use((req, res, next) => {
+    const origin = String(req.headers.origin || '').replace(/\/+$/, '');
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Expose-Headers', 'X-Checksum-SHA256, Content-Length');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(origin && allowedOrigins.has(origin) ? 204 : 403).end();
+      return;
+    }
+    next();
+  });
+}
+
 // IP Blocklist enforcement
 app.use((req, res, next) => {
   if (req.path === '/api/health') return next();
@@ -432,30 +558,133 @@ app.get('/sitemap.xml', (req, res) => {
 app.get('/api/auth/setup-status', (_req, res) => {
   const adminCount = (db.prepare(`SELECT COUNT(*) as cnt FROM users WHERE role = 'admin'`).get() as { cnt: number }).cnt;
   const envPasscodeSet = Boolean(process.env.ADMIN_PASSCODE?.trim());
-  const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
+  const googleClientId = FIREBASE_OAUTH_CLIENT_ID;
   const settings = getSetting<MarketplaceSettings>('marketplace', DEFAULT_MARKETPLACE_SETTINGS);
   res.json({
     adminExists: adminCount > 0,
     envPasscodeSet,
     needsFirstRunClaim: adminCount === 0,
-    firebaseConfigured: Boolean(process.env.FIREBASE_PROJECT_ID?.trim()),
-    googleAuthConfigured: Boolean(googleClientId),
+    firebaseConfigured: Boolean(FIREBASE_PROJECT_ID),
+    firebaseProjectId: FIREBASE_PROJECT_ID,
+    googleAuthConfigured: Boolean(googleClientId || FIREBASE_PROJECT_ID),
     googleClientId,
     allowNewRegistrations: settings.allowNewRegistrations,
     maintenanceMode: settings.maintenanceMode,
   });
 });
 
+function completeVerifiedExternalSignIn(params: {
+  email: string;
+  name: string;
+  picture: string;
+  providerReason: 'firebase_google' | 'google_oauth';
+  req: Request;
+  res: Response;
+}): void {
+  const { email, name, picture, providerReason, req, res } = params;
+  const isSuperAdmin = email === SUPER_ADMIN_EMAIL;
+  const now = new Date().toISOString();
+  const existing = db.prepare(`SELECT * FROM users WHERE email = ?`).get(email) as (AuthUser & { password_hash: string }) | undefined;
+
+  if (existing) {
+    if (existing.suspended || existing.banned) {
+      recordLoginAttempt({ userId: existing.id, email, success: false, reason: existing.banned ? 'banned' : 'suspended', req });
+      res.status(403).json({ error: existing.banned ? 'This account has been banned.' : 'This account has been suspended.' });
+      return;
+    }
+    if (isSuperAdmin && existing.role !== 'admin') {
+      db.prepare(`UPDATE users SET role = 'admin', admin_role = 'super_admin', email_verified = 1, avatar_url = ?, updated_at = ? WHERE id = ?`).run(
+        safeExternalUrl(picture) || existing.avatar_url || '',
+        now,
+        existing.id
+      );
+    } else {
+      db.prepare(`UPDATE users SET email_verified = 1, avatar_url = ?, updated_at = ? WHERE id = ?`).run(
+        safeExternalUrl(picture) || existing.avatar_url || '',
+        now,
+        existing.id
+      );
+    }
+    const refreshed = db.prepare(`SELECT * FROM users WHERE id = ?`).get(existing.id) as unknown as AuthUser;
+    const token = createSessionForUser(existing.id, req);
+    recordLoginAttempt({ userId: existing.id, email, success: true, reason: providerReason, req });
+    logAudit({ actorUserId: existing.id, actorEmail: email, action: 'user.google_login', resourceType: 'session', resourceId: existing.id, ipAddress: getClientIp(req) });
+    res.json({ token, user: getPublicUser(refreshed) });
+    return;
+  }
+
+  const settings = getSetting<MarketplaceSettings>('marketplace', DEFAULT_MARKETPLACE_SETTINGS);
+  if (!settings.allowNewRegistrations && !isSuperAdmin) {
+    res.status(403).json({ error: 'New user registrations are currently closed.' });
+    return;
+  }
+  const id = newId('usr');
+  const displayName = (name || email.split('@')[0] || 'User').slice(0, 80);
+  const randomUnusablePass = generateOpaqueToken(32);
+  db.prepare(
+    `INSERT INTO users (id, email, password_hash, name, avatar_url, role, admin_role, email_verified, kyc_status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+  ).run(
+    id,
+    email,
+    hashPassword(randomUnusablePass),
+    displayName,
+    safeExternalUrl(picture) || '',
+    isSuperAdmin ? 'admin' : 'user',
+    isSuperAdmin ? 'super_admin' : '',
+    isSuperAdmin ? 'verified' : 'unverified',
+    now,
+    now
+  );
+  const created = db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as unknown as AuthUser;
+  const token = createSessionForUser(id, req);
+  recordLoginAttempt({ userId: id, email, success: true, reason: `${providerReason}_register`, req });
+  logAudit({
+    actorUserId: id,
+    actorEmail: email,
+    action: isSuperAdmin ? 'admin.google_initialized' : 'user.google_registered',
+    resourceType: 'user',
+    resourceId: id,
+    ipAddress: getClientIp(req),
+  });
+  res.status(201).json({ token, user: getPublicUser(created) });
+}
+
+app.post('/api/auth/firebase', authLimiter, async (req, res) => {
+  const parsed = z.object({ idToken: z.string().min(20).max(8192) }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Valid Firebase ID token is required.' });
+    return;
+  }
+  if (!FIREBASE_PROJECT_ID) {
+    res.status(503).json({ error: 'Firebase Authentication is not configured on this server.' });
+    return;
+  }
+  try {
+    const verified = await verifyFirebaseIdToken(parsed.data.idToken, FIREBASE_PROJECT_ID);
+    completeVerifiedExternalSignIn({
+      email: verified.email,
+      name: verified.name,
+      picture: verified.picture,
+      providerReason: 'firebase_google',
+      req,
+      res,
+    });
+  } catch (err) {
+    res.status(401).json({ error: err instanceof Error ? err.message : 'Firebase token verification failed.' });
+  }
+});
+
 app.post('/api/auth/google', authLimiter, async (req, res) => {
-  const parsed = z.object({ idToken: z.string().min(20).max(4096) }).safeParse(req.body);
+  const parsed = z.object({ idToken: z.string().min(20).max(8192) }).safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Valid Google ID token is required.' });
     return;
   }
-  const configuredClientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
+  const configuredClientId = FIREBASE_OAUTH_CLIENT_ID;
   if (!configuredClientId) {
     res.status(503).json({
-      error: 'Google Authentication is not yet configured. Set GOOGLE_CLIENT_ID in environment secrets and add your app URL as an authorized origin.',
+      error: 'Google Authentication is not yet configured. Use Firebase Google Sign-In or set GOOGLE_CLIENT_ID.',
     });
     return;
   }
@@ -485,73 +714,14 @@ app.post('/api/auth/google', authLimiter, async (req, res) => {
       res.status(401).json({ error: 'Google session token has expired. Please sign in again.' });
       return;
     }
-    const email = claims.email.trim().toLowerCase();
-    const isSuperAdmin = email === SUPER_ADMIN_EMAIL;
-    const now = new Date().toISOString();
-    const existing = db.prepare(`SELECT * FROM users WHERE email = ?`).get(email) as (AuthUser & { password_hash: string }) | undefined;
-
-    if (existing) {
-      if (existing.suspended || existing.banned) {
-        recordLoginAttempt({ userId: existing.id, email, success: false, reason: existing.banned ? 'banned' : 'suspended', req });
-        res.status(403).json({ error: existing.banned ? 'This account has been banned.' : 'This account has been suspended.' });
-        return;
-      }
-      if (isSuperAdmin && existing.role !== 'admin') {
-        db.prepare(`UPDATE users SET role = 'admin', admin_role = 'super_admin', email_verified = 1, avatar_url = ?, updated_at = ? WHERE id = ?`).run(
-          safeExternalUrl(claims.picture) || existing.avatar_url || '',
-          now,
-          existing.id
-        );
-      } else {
-        db.prepare(`UPDATE users SET email_verified = 1, avatar_url = ?, updated_at = ? WHERE id = ?`).run(
-          safeExternalUrl(claims.picture) || existing.avatar_url || '',
-          now,
-          existing.id
-        );
-      }
-      const refreshed = db.prepare(`SELECT * FROM users WHERE id = ?`).get(existing.id) as unknown as AuthUser;
-      const token = createSessionForUser(existing.id, req);
-      recordLoginAttempt({ userId: existing.id, email, success: true, reason: 'google_login', req });
-      logAudit({ actorUserId: existing.id, actorEmail: email, action: 'user.google_login', resourceType: 'session', resourceId: existing.id, ipAddress: getClientIp(req) });
-      res.json({ token, user: getPublicUser(refreshed) });
-      return;
-    }
-
-    const settings = getSetting<MarketplaceSettings>('marketplace', DEFAULT_MARKETPLACE_SETTINGS);
-    if (!settings.allowNewRegistrations && !isSuperAdmin) {
-      res.status(403).json({ error: 'New user registrations are currently closed.' });
-      return;
-    }
-    const id = newId('usr');
-    const displayName = (claims.name || email.split('@')[0] || 'User').slice(0, 80);
-    const randomUnusablePass = generateOpaqueToken(32);
-    db.prepare(
-      `INSERT INTO users (id, email, password_hash, name, avatar_url, role, admin_role, email_verified, kyc_status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
-    ).run(
-      id,
-      email,
-      hashPassword(randomUnusablePass),
-      displayName,
-      safeExternalUrl(claims.picture) || '',
-      isSuperAdmin ? 'admin' : 'user',
-      isSuperAdmin ? 'super_admin' : '',
-      isSuperAdmin ? 'verified' : 'unverified',
-      now,
-      now
-    );
-    const created = db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as unknown as AuthUser;
-    const token = createSessionForUser(id, req);
-    recordLoginAttempt({ userId: id, email, success: true, reason: 'google_register', req });
-    logAudit({
-      actorUserId: id,
-      actorEmail: email,
-      action: isSuperAdmin ? 'admin.google_initialized' : 'user.google_registered',
-      resourceType: 'user',
-      resourceId: id,
-      ipAddress: getClientIp(req),
+    completeVerifiedExternalSignIn({
+      email: claims.email.trim().toLowerCase(),
+      name: claims.name || claims.email.split('@')[0] || 'User',
+      picture: claims.picture || '',
+      providerReason: 'google_oauth',
+      req,
+      res,
     });
-    res.status(201).json({ token, user: getPublicUser(created) });
   } catch {
     res.status(502).json({ error: 'Unable to contact Google verification service. Please try again.' });
   }

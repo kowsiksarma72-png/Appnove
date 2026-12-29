@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef, type FormEvent } from 'react';
 import { UploadCloud, Pause, Play, X, Sparkles, ShieldCheck, Code2 } from 'lucide-react';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip } from 'recharts';
-import { apiFetch, getAuthToken } from '../lib/api';
+import { apiFetch, apiUrl, getAuthToken } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import type { ApkInspectionReport, AppSummary, PublicUser } from '../types/appnova';
 import { APP_CATEGORIES, formatBytes, formatDateShort } from '../utils/marketplace';
@@ -272,7 +272,7 @@ export function DeveloperConsole() {
         }
         const slice = selectedFile.slice(offset, offset + chunkSize);
         const buf = await slice.arrayBuffer();
-        const resp = await fetch(`/api/dev/uploads/${init.uploadId}/chunk`, {
+        const resp = await fetch(apiUrl(`/api/dev/uploads/${init.uploadId}/chunk`), {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/octet-stream',
